@@ -10,6 +10,9 @@
 (require 'cl-lib)
 (require 'subr-x)
 
+(defconst write-aid-version "0.0.0"
+  "Version of WRITE-AID.")
+
 (defgroup write-aid nil
   "Offline manuscript statistics and writing tools."
   :group 'text)
