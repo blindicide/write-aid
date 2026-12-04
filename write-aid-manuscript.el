@@ -21,18 +21,33 @@
 (defvar write-aid--before-activate-hook nil)
 (defvar write-aid--before-delete-hook nil)
 
+(defun write-aid--expand-local (file &optional directory)
+  "Expand FILE relative to DIRECTORY, rejecting remote paths before I/O."
+  (when (or (file-remote-p file)
+            (and (not (file-name-absolute-p file))
+                 (file-remote-p (or directory default-directory))))
+    (user-error "Remote paths are not supported: %s" file))
+  (let ((expanded (let ((file-name-handler-alist nil))
+                    (expand-file-name file directory))))
+    (when (file-remote-p expanded)
+      (user-error "Remote paths are not supported: %s" file))
+    expanded))
+
+(defun write-aid--read-local-file (prompt)
+  "Read an existing local filename with PROMPT, without remote completion."
+  (let* ((default-directory (if (file-remote-p default-directory) "~/" default-directory))
+         (default (unless (and buffer-file-name (file-remote-p buffer-file-name)) buffer-file-name))
+         (file (let ((file-name-handler-alist nil))
+                 (read-file-name prompt nil default t))))
+    (write-aid--expand-local file)))
+
 (defun write-aid--data-path (name)
   "Return the local metadata path for NAME."
-  (let ((directory (expand-file-name write-aid-data-directory "~/")))
-    (when (file-remote-p directory)
-      (user-error "WRITE-AID's data directory must be local"))
-    (expand-file-name name directory)))
+  (expand-file-name name (write-aid--expand-local write-aid-data-directory "~/")))
 
 (defun write-aid--canonical (file)
   "Return FILE's expanded canonical local path."
-  (let ((path (expand-file-name file)))
-    (when (file-remote-p path)
-      (user-error "Remote files are not supported: %s" file))
+  (let ((path (write-aid--expand-local file)))
     (let ((file-name-handler-alist nil))
       (file-truename path))))
 
@@ -75,42 +90,48 @@ Refuse to replace malformed or unsupported metadata instead of repairing it
 silently."
   (let ((path (write-aid--data-path name)))
     (condition-case err
-        (let ((file-name-handler-alist nil))
-          (cond
-           ((file-symlink-p path) (error "metadata file is a symbolic link"))
-           ((not (file-exists-p path)) default)
-           ((not (file-regular-p path)) (error "metadata is not a regular file"))
-           (t (with-temp-buffer
-                (let ((coding-system-for-read 'utf-8-unix))
-                  (insert-file-contents path))
-                (let ((value (json-parse-buffer :object-type 'alist :array-type 'array
-                                                :null-object :null :false-object :false)))
-                  (skip-chars-forward " \t\r\n")
-                  (unless (and (eobp) (listp value) (eql (alist-get 'version value) 1)
-                               (funcall validator value))
-                    (error "invalid or unsupported WRITE-AID metadata"))
-                  value)))))
+         (with-temp-buffer
+           (if (let ((file-name-handler-alist nil)
+                     (coding-system-for-read 'utf-8-unix)
+                     (format-alist nil)
+                     (after-insert-file-functions nil))
+                 (cond
+                  ((file-symlink-p path) (error "metadata file is a symbolic link"))
+                  ((not (file-exists-p path)) nil)
+                  ((not (file-regular-p path)) (error "metadata is not a regular file"))
+                  (t (insert-file-contents path))))
+               (let ((value (json-parse-buffer :object-type 'alist :array-type 'array
+                                               :null-object :null :false-object :false)))
+                 (skip-chars-forward " \t\r\n")
+                 (unless (and (eobp) (listp value) (eql (alist-get 'version value) 1)
+                              (funcall validator value))
+                   (error "invalid or unsupported WRITE-AID metadata"))
+                 value)
+             default))
       (error (user-error "Cannot read %s: %s (left unchanged)"
                          path (error-message-string err))))))
 
 (defun write-aid--json-write (name default validator value)
   "Atomically write VALUE to NAME, checking existing and new metadata.
 DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
+  (write-aid--json-read name default validator)
+  (unless (and (eql (alist-get 'version value) 1) (funcall validator value))
+    (error "Refusing to save invalid WRITE-AID metadata to %s" (write-aid--data-path name)))
   (let ((path (write-aid--data-path name))
         (file-name-handler-alist nil)
         temporary)
-    (write-aid--json-read name default validator)
-    (unless (and (eql (alist-get 'version value) 1) (funcall validator value))
-      (error "Refusing to save invalid WRITE-AID metadata to %s" path))
     (make-directory (file-name-directory path) t)
     (unwind-protect
         (progn
           (setq temporary (make-temp-file (expand-file-name ".write-aid-" (file-name-directory path))))
-          (let ((coding-system-for-write 'utf-8-unix)
-                (write-region-inhibit-fsync nil))
-            (write-region (concat (json-serialize value :null-object :null :false-object :false)
-                                  "\n")
-                          nil temporary nil 'silent))
+           (with-temp-buffer
+             (let ((coding-system-for-write 'utf-8-unix)
+                   (write-region-annotate-functions nil)
+                   (write-region-inhibit-fsync nil)
+                   (format-alist nil))
+               (write-region (concat (json-serialize value :null-object :null :false-object :false)
+                                     "\n")
+                             nil temporary nil 'silent)))
           (rename-file temporary path t)
           (setq temporary nil))
       (when temporary (delete-file temporary)))
@@ -180,7 +201,7 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
 
 (defun write-aid--files (record)
   "Return the expanded file paths of manuscript RECORD in their stored order."
-  (mapcar (lambda (path) (expand-file-name path "~/")) (alist-get 'files record)))
+  (mapcar (lambda (path) (write-aid--expand-local path "~/")) (alist-get 'files record)))
 
 (defun write-aid--read-member (manuscript prompt)
   "Prompt for a file in MANUSCRIPT using PROMPT."
@@ -226,8 +247,7 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
 (defun write-aid-create-manuscript (name first-file)
   "Create and select manuscript NAME with FIRST-FILE.  Return its identifier."
   (interactive (list (read-string "Manuscript name: ")
-                     (read-file-name "First file: " nil buffer-file-name t)))
-  (run-hook-with-args 'write-aid--before-activate-hook nil)
+                     (write-aid--read-local-file "First file: ")))
   (let* ((catalog (write-aid--manuscripts))
          (id (write-aid--new-id))
          (record `((id . ,id) (name . ,(write-aid--check-name catalog name))
@@ -235,6 +255,7 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
     (setf (alist-get 'manuscripts catalog)
           (vconcat (alist-get 'manuscripts catalog) (vector record))
           (alist-get 'active catalog) id)
+    (run-hook-with-args 'write-aid--before-activate-hook id)
     (write-aid--save-manuscripts catalog)
     (when (called-interactively-p 'interactive)
       (message "Created manuscript %s" (alist-get 'name record)))
@@ -251,9 +272,9 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
 (defun write-aid-select-manuscript (id)
   "Select manuscript ID as active."
   (interactive (list (write-aid--read-manuscript "Select manuscript: ")))
-  (run-hook-with-args 'write-aid--before-activate-hook id)
   (let ((catalog (write-aid--manuscripts)))
     (unless (write-aid--find-manuscript catalog id) (user-error "Unknown manuscript"))
+    (run-hook-with-args 'write-aid--before-activate-hook id)
     (setf (alist-get 'active catalog) id)
     (write-aid--save-manuscripts catalog)))
 
@@ -268,12 +289,12 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
 (defun write-aid-delete-manuscript (id)
   "Delete manuscript definition ID without deleting source files or history."
   (interactive (list (write-aid--read-manuscript "Delete manuscript definition: ")))
-  (run-hook-with-args 'write-aid--before-delete-hook id)
   (let* ((catalog (write-aid--manuscripts))
          (record (or (write-aid--find-manuscript catalog id) (user-error "Unknown manuscript"))))
     (when (or (not (called-interactively-p 'interactive))
-              (yes-or-no-p (format "Delete the definition for %s (keep all files)? "
-                                   (alist-get 'name record))))
+               (yes-or-no-p (format "Delete the definition for %s (keep all files)? "
+                                    (alist-get 'name record))))
+      (run-hook-with-args 'write-aid--before-delete-hook id)
       (setf (alist-get 'manuscripts catalog)
             (vconcat (remove record (append (alist-get 'manuscripts catalog) nil))))
       (when (equal id (alist-get 'active catalog)) (setf (alist-get 'active catalog) :null))
@@ -281,7 +302,7 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
 
 (defun write-aid-add-file (file &optional id)
   "Append FILE to manuscript ID, defaulting to the active manuscript."
-  (interactive (list (read-file-name "Add file to active manuscript: " nil buffer-file-name t)))
+  (interactive (list (write-aid--read-local-file "Add file to active manuscript: ")))
   (write-aid--edit-manuscript
    (or id (alist-get 'id (write-aid--manuscript)))
    (lambda (record _catalog)
@@ -352,6 +373,7 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
 
 (defvar-local write-aid--buffer-stats-cache nil)
 (defvar-local write-aid--buffer-words-cache nil)
+(defvar-local write-aid--buffer-text-tick nil)
 (defvar write-aid--disk-count-cache (make-hash-table :test #'equal))
 (defconst write-aid--binary-characters
   (concat "[\0-\x08\x0e-\x1f\x7f"
@@ -367,17 +389,20 @@ DEFAULT and VALIDATOR are passed to `write-aid--json-read'."
         (find-buffer-visiting path))))
 
 (defun write-aid--check-text ()
-  "Reject readily recognizable binary buffers or undecodable byte sequences."
+  "Reject recognizable binary or undecodable text in the accessible buffer."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward write-aid--binary-characters nil t)
-      (user-error "Binary or undecodable contents; expected local text"))))
+    (save-match-data
+      (let ((tick (buffer-chars-modified-tick)))
+        (unless (and (not (buffer-narrowed-p)) (eql tick write-aid--buffer-text-tick))
+          (goto-char (point-min))
+          (when (re-search-forward write-aid--binary-characters nil t)
+            (user-error "Binary or undecodable contents; expected local text"))
+          (unless (buffer-narrowed-p) (setq write-aid--buffer-text-tick tick)))))))
 
 (defun write-aid--with-source (path function &optional visiting)
   "Call FUNCTION widened in local text PATH, preferring its visiting buffer.
 VISITING is the visiting buffer if the caller already found it."
-  (let ((path (expand-file-name path "~/")))
-    (when (file-remote-p path) (user-error "Remote files are unsupported"))
+  (let ((path (write-aid--expand-local path "~/")))
     (let ((buffer (or visiting (write-aid--visiting-buffer path)))
           (file-name-handler-alist nil))
       (cond
@@ -386,7 +411,9 @@ VISITING is the visiting buffer if the caller already found it."
           (save-restriction
             (widen)
             (save-excursion
-              (save-match-data (funcall function))))))
+             (save-match-data
+               (write-aid--check-text)
+               (funcall function))))))
        (t
         (write-aid--check-local-file path)
         (with-temp-buffer
@@ -420,18 +447,16 @@ VISITING is the visiting buffer if the caller already found it."
   (write-aid--with-source
    path
    (lambda ()
-     (let* ((key (list (buffer-chars-modified-tick) path write-aid-chapter-patterns))
+      (let* ((key (list (buffer-chars-modified-tick) path (copy-tree write-aid-chapter-patterns)))
             (cached (and (not refresh) (equal key (car write-aid--buffer-stats-cache))
                          (cdr write-aid--buffer-stats-cache))))
-       (or cached
-           (progn
-             (write-aid--check-text)
-             (let ((result (write-aid--file-stats-create
-                            :path path :chapters (write-aid--chapters path)
-                            :stats (write-aid--scan (point-min) (point-max) path))))
-               (when buffer-file-name
-                 (setq write-aid--buffer-stats-cache (cons key result)))
-               result)))))))
+        (or cached
+            (let ((result (write-aid--file-stats-create
+                           :path path :chapters (write-aid--chapters path)
+                           :stats (write-aid--scan (point-min) (point-max) path))))
+              (when buffer-file-name
+                (setq write-aid--buffer-stats-cache (cons key result)))
+              result))))))
 
 (defun write-aid--summarize (record &optional refresh)
   "Return manuscript statistics for RECORD, collecting any unavailable files.
@@ -452,10 +477,11 @@ If REFRESH is non-nil, recalculate even unchanged open buffers."
 
 (defun write-aid--file-count (path kind)
   "Get PATH's lightweight count for KIND (`words' or `chars')."
-  (let ((visiting (write-aid--visiting-buffer path)))
+  (let* ((path (write-aid--expand-local path "~/"))
+         (visiting (write-aid--visiting-buffer path)))
     (cond
      ((and visiting (eq kind 'chars))
-      (with-current-buffer visiting (buffer-size)))
+      (write-aid--with-source path #'buffer-size visiting))
      (visiting
       (with-current-buffer visiting
         (let ((tick (buffer-chars-modified-tick)))
@@ -483,7 +509,6 @@ If REFRESH is non-nil, recalculate even unchanged open buffers."
 
 (defun write-aid--count-words ()
   "Count words in the accessible portion of the current buffer."
-  (write-aid--check-text)
   (let ((count 0))
     (write-aid--map-words (lambda (_word _position) (cl-incf count))
                           (point-min) (point-max) t)

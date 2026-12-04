@@ -178,11 +178,10 @@ TAB to move to a button, RET to activate it, and \\[quit-window] to quit."
                     (if (eq kind 'buffer) (point-max) (marker-position (write-aid--scope-end scope)))
                     source title))))
       ((or 'file 'chapter)
-       (write-aid--with-source
-        source
-        (lambda ()
-          (write-aid--check-text)
-          (if (eq kind 'file)
+        (write-aid--with-source
+         source
+         (lambda ()
+           (if (eq kind 'file)
               (funcall function (point-min) (point-max) source title)
             (let ((chapter (nth (write-aid--scope-index scope) (write-aid--chapters source))))
               (unless chapter (user-error "This chapter no longer exists; refresh the chapter index"))
@@ -210,7 +209,6 @@ Each element of FILES is a list of measured chapters in a single file."
            (write-aid--with-source
             path
             (lambda ()
-              (write-aid--check-text)
               (let ((chapters (write-aid--chapters path)))
                 (dolist (chapter chapters chapters)
                   (let ((words 0) (start (write-aid--chapter-start chapter))
@@ -240,7 +238,7 @@ Each element of FILES is a list of measured chapters in a single file."
     ("region" (unless (use-region-p) (user-error "Select a region first"))
      (write-aid--region-scope (region-beginning) (region-end)))
     ("buffer" (write-aid--buffer-scope))
-    ("file" (write-aid--file-scope (read-file-name "Analyze file: " nil buffer-file-name t)))
+    ("file" (write-aid--file-scope (write-aid--read-local-file "Analyze file: ")))
     ("chapter" (write-aid--pick-chapter))
     ("manuscript" (write-aid--manuscript-scope))))
 
@@ -278,7 +276,7 @@ Each element of FILES is a list of measured chapters in a single file."
 
 (defun write-aid-file-statistics (file)
   "Analyze local FILE, preferring any unsaved visiting buffer."
-  (interactive (list (read-file-name "Analyze file: " nil buffer-file-name t)))
+  (interactive (list (write-aid--read-local-file "Analyze file: ")))
   (write-aid--statistics-view (write-aid--file-scope file)))
 
 (defun write-aid-chapter-statistics (scope)
@@ -321,10 +319,9 @@ use the active manuscript.  With a prefix argument, choose the scope."
             results warnings)
         (dolist (file (write-aid--files record))
           (condition-case err
-              (push (write-aid--with-source
-                     file (lambda ()
-                            (write-aid--check-text)
-                            (write-aid--repetitions (point-min) (point-max) file
+               (push (write-aid--with-source
+                      file (lambda ()
+                             (write-aid--repetitions (point-min) (point-max) file
                                                     (write-aid--source-label file))))
                     results)
             (error (push (cons file (error-message-string err)) warnings))))
@@ -443,10 +440,11 @@ Use a prefix argument to choose the scope."
              (write-aid--insert " (%d files)" (length (alist-get 'files record))))))
        (when active
          (write-aid--heading (format "Files in %s" (alist-get 'name active)))
-         (write-aid--actions
-          (list "Add file" (lambda () (write-aid--command-and-refresh #'write-aid-add-file)))
-          (list "Remove file" (lambda () (write-aid--command-and-refresh #'write-aid-remove-file)))
-          (list "Reorder files" (lambda () (write-aid--command-and-refresh #'write-aid-reorder-file))))
+          (write-aid--actions
+           (list "Add file" (lambda () (write-aid--command-and-refresh #'write-aid-add-file)))
+           (list "Remove file" (lambda () (write-aid--command-and-refresh #'write-aid-remove-file)))
+           (list "Reorder files" (lambda () (write-aid--command-and-refresh #'write-aid-reorder-file)))
+           (list "Refresh statistics" #'write-aid-dashboard))
          (write-aid--file-list active))))))
 
 (defun write-aid--goal-progress (goal stats)

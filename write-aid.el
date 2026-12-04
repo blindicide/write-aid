@@ -1,6 +1,7 @@
 ;;; write-aid.el --- Offline writing assistance for manuscripts -*- lexical-binding: t; -*-
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: text, wp
 

@@ -10,7 +10,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 
-(defconst write-aid-version "0.0.0"
+(defconst write-aid-version "0.1.0"
   "Version of WRITE-AID.")
 
 (defgroup write-aid nil
@@ -44,6 +44,9 @@ Only matches covering the entire line are accepted."
 (defconst write-aid--not-whitespace (concat "[^" write-aid--whitespace "]+"))
 (defconst write-aid--not-whitespace-or-period
   (concat "[^." write-aid--whitespace "]+"))
+(defconst write-aid--blank-line (concat "[" write-aid--horizontal-space "]*$"))
+(defconst write-aid--dash-paragraph-start
+  (concat "^[" write-aid--horizontal-space "]*—"))
 
 (defsubst write-aid--word-base-p (char)
   "Return non-nil when CHAR is a Unicode letter or decimal digit."
@@ -146,22 +149,32 @@ When COUNT-ONLY is non-nil, call it with nil instead of the word string."
       total)))
 
 (defun write-aid--dialogue (start end)
-  "Count non-whitespace characters in the union of dialogue spans."
-  (let (spans)
-    (dolist (regexp (list "\"[^\"]*\"" "“[^”]*”" "«[^»]*»"
-                          (concat "^[" write-aid--horizontal-space "]*—.*")))
-      (save-excursion
-        (goto-char start)
-        (while (re-search-forward regexp end t)
-          (push (cons (match-beginning 0) (match-end 0)) spans))))
-    (let (merged)
-      (dolist (span (sort spans (lambda (a b) (< (car a) (car b)))))
-        (if (and merged (<= (car span) (cdar merged)))
-            (setcdr (car merged) (max (cdar merged) (cdr span)))
-          (push span merged)))
-      (cl-loop for (beg . stop) in merged
-               sum (write-aid--matching-length
-                    write-aid--not-whitespace beg stop)))))
+  "Count non-whitespace characters in dialogue spans between START and END."
+  (save-excursion
+    (save-restriction
+      (save-match-data
+        (narrow-to-region start end)
+        (let (spans merged)
+          (dolist (regexp '("\"[^\"]*\"" "“[^”]*”" "«[^»]*»"))
+            (goto-char start)
+            (while (re-search-forward regexp nil t)
+              (push (cons (match-beginning 0) (match-end 0)) spans)))
+          (goto-char start)
+          (while (re-search-forward write-aid--dash-paragraph-start nil t)
+            ;; A dash at the beginning of a dialogue line can continue onto
+            ;; subsequent nonblank lines, even in hard-wrapped plain text.
+            (let ((beg (match-beginning 0)))
+              (forward-line 1)
+              (while (and (not (eobp)) (not (looking-at-p write-aid--blank-line)))
+                (forward-line 1))
+              (push (cons beg (point)) spans)))
+          (dolist (span (sort spans (lambda (a b) (< (car a) (car b)))))
+            (if (and merged (<= (car span) (cdar merged)))
+                (setcdr (car merged) (max (cdar merged) (cdr span)))
+              (push span merged)))
+          (cl-loop for (beg . stop) in merged
+                   sum (write-aid--matching-length
+                        write-aid--not-whitespace beg stop)))))))
 
 (defun write-aid--paragraph-record (stats source start end)
   "Record a paragraph in STATS for SOURCE from START up to END."
@@ -187,7 +200,6 @@ SOURCE is a buffer or absolute file name used for navigation."
       (save-match-data
         (narrow-to-region start end)
         (let ((stats (write-aid--stats-create :chars (- end start)))
-              (blank (concat "[" write-aid--horizontal-space "]*$"))
               paragraph-start paragraph-end)
           (setf (write-aid--stats-nonspace stats)
                 (write-aid--matching-length write-aid--not-whitespace start end)
@@ -205,7 +217,7 @@ SOURCE is a buffer or absolute file name used for navigation."
           (goto-char start)
           (while (< (point) end)
             (cl-incf (write-aid--stats-lines stats))
-            (if (looking-at-p blank)
+            (if (looking-at-p write-aid--blank-line)
                 (when paragraph-start
                   (write-aid--paragraph-record
                    stats source paragraph-start paragraph-end)
@@ -255,13 +267,14 @@ SOURCE is a buffer or absolute file name used for navigation."
           (start (point-min))
           (end (point-max))
           headings chapters)
-      (while (< (point) end)
-        (let ((line (buffer-substring-no-properties (point) (line-end-position))))
-          (when (cl-some (lambda (regexp)
-                           (string-match-p (concat "\\`\\(?:" regexp "\\)\\'") line))
-                         write-aid-chapter-patterns)
-            (push (cons (point) (string-trim line)) headings)))
-        (forward-line 1))
+      (let ((patterns (mapcar (lambda (regexp) (concat "\\`\\(?:" regexp "\\)\\'"))
+                              write-aid-chapter-patterns)))
+        (with-case-table (standard-case-table)
+          (while (< (point) end)
+            (let ((line (buffer-substring-no-properties (point) (line-end-position))))
+              (when (cl-some (lambda (pattern) (string-match-p pattern line)) patterns)
+                (push (cons (point) (string-trim line)) headings)))
+            (forward-line 1))))
       (setq headings (nreverse headings))
       (when (and headings (> (caar headings) start))
         (push (write-aid--chapter-create :title "Preamble" :source source
